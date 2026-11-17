@@ -11,6 +11,66 @@ from bandit.core import extension_loader
 LOG = logging.getLogger(__name__)
 
 
+class BanditPlugin:
+    """Per-test-set binding of a plugin function to its configuration.
+
+    Bandit plugins are plain functions discovered once by the extension
+    manager and shared across every :class:`BanditTestSet` built in the
+    process. Historically the per-test-set data (the ``_config`` value and,
+    for the built-in blacklist test, ``_checks``/``_test_id``) was written
+    straight onto those shared function objects. When more than one test set
+    was constructed in the same process (for example when several profiles
+    were scanned sequentially), the later construction silently overwrote
+    the earlier one, so an earlier profile could scan with another profile's
+    blacklist or plugin configuration.
+
+    This wrapper keeps all per-test-set state on a dedicated instance while
+    delegating the actual test execution and the immutable plugin metadata
+    (``__name__``, ``_test_id``, ``_checks``, ``_takes_config`` ...) to the
+    underlying plugin function. The underlying function is never mutated, so
+    bindings belonging to different test sets cannot interfere.
+
+    Third-party plugins remain plain functions decorated with
+    ``bandit.core.test_properties`` helpers exactly as before; nothing in the
+    plugin authoring contract changes. The wrapper simply presents the same
+    callable surface (``__name__``, ``_test_id``, ``_checks``, ``_config``)
+    that :class:`bandit.core.tester.BanditTester` and existing tests rely on.
+    """
+
+    def __init__(self, plugin, config, checks=None, test_id=None):
+        self._plugin = plugin
+        self._config = config
+        self._has_config = hasattr(plugin, "_takes_config")
+        # ``_checks``/``_test_id`` only need overriding for the built-in
+        # blacklist test, whose generic function carries no decorators. For
+        # ordinary plugins the decorator-provided attributes are reused.
+        self._checks = (
+            list(checks) if checks is not None else list(plugin._checks)
+        )
+        self._test_id = test_id if test_id is not None else plugin._test_id
+
+    def __call__(self, context, config=None):
+        if config is None and self._has_config:
+            config = self._config
+        if self._has_config or config is not None:
+            return self._plugin(context, config)
+        # Plugins without @takes_config only accept the context; keep the
+        # original single-argument calling contract intact.
+        return self._plugin(context)
+
+    def __getattr__(self, name):
+        # Only delegate the bandit plugin metadata contract. Implementing
+        # this as an explicit allow-list (rather than delegating every
+        # unknown attribute) keeps the standard Python protocol intact:
+        # in particular dunder lookups such as ``__deepcopy__`` must raise
+        # AttributeError normally instead of being forwarded to the wrapped
+        # function object, otherwise ``copy.copy`` of structures holding the
+        # binding misbehaves.
+        if name in ("__name__", "__doc__", "__module__", "_takes_config"):
+            return getattr(self._plugin, name)
+        raise AttributeError(name)
+
+
 class BanditTestSet:
     def __init__(self, config, profile=None):
         if not profile:
@@ -18,7 +78,9 @@ class BanditTestSet:
         extman = extension_loader.MANAGER
         filtering = self._get_filter(config, profile)
         self.plugins = [
-            p for p in extman.plugins if p.plugin._test_id in filtering
+            BanditPlugin(p.plugin, None)
+            for p in extman.plugins
+            if p.plugin._test_id in filtering
         ]
         self.plugins.extend(self._load_builtins(filtering, profile))
         self._load_tests(config, self.plugins)
@@ -58,12 +120,6 @@ class BanditTestSet:
 
     def _load_builtins(self, filtering, profile):
         """loads up builtin functions, so they can be filtered."""
-
-        class Wrapper:
-            def __init__(self, name, plugin):
-                self.name = name
-                self.plugin = plugin
-
         extman = extension_loader.MANAGER
         blacklist = profile.get("blacklist")
         if not blacklist:  # not overridden by legacy data
@@ -76,32 +132,38 @@ class BanditTestSet:
         if not blacklist:
             return []
 
-        # this dresses up the blacklist to look like a plugin, but
-        # the '_checks' data comes from the blacklist information.
-        # the '_config' is the filtered blacklist data set.
-        blacklisting.blacklist._test_id = "B001"
-        blacklisting.blacklist._checks = blacklist.keys()
-        blacklisting.blacklist._config = blacklist
-
-        return [Wrapper("blacklist", blacklisting.blacklist)]
+        # Dress the generic blacklist function up as a plugin for this test
+        # set only. The filtered blacklist data is the wrapper's config and
+        # the node types it targets become its checks; the shared
+        # ``blacklisting.blacklist`` function object is left untouched so
+        # concurrent/sequential test sets cannot rewrite each other.
+        bound_blacklist = BanditPlugin(
+            blacklisting.blacklist,
+            blacklist,
+            checks=blacklist.keys(),
+            test_id="B001",
+        )
+        return [bound_blacklist]
 
     def _load_tests(self, config, plugins):
         """Builds a dict mapping tests to node types."""
         self.tests = {}
         for plugin in plugins:
-            if hasattr(plugin.plugin, "_takes_config"):
+            if hasattr(plugin, "_takes_config"):
                 # TODO(??): config could come from profile ...
-                cfg = config.get_option(plugin.plugin._takes_config)
+                cfg = config.get_option(plugin._takes_config)
                 if cfg is None:
-                    genner = importlib.import_module(plugin.plugin.__module__)
-                    cfg = genner.gen_config(plugin.plugin._takes_config)
-                plugin.plugin._config = cfg
-            for check in plugin.plugin._checks:
-                self.tests.setdefault(check, []).append(plugin.plugin)
+                    genner = importlib.import_module(
+                        plugin._plugin.__module__
+                    )
+                    cfg = genner.gen_config(plugin._takes_config)
+                plugin._config = cfg
+            for check in plugin._checks:
+                self.tests.setdefault(check, []).append(plugin)
                 LOG.debug(
                     "added function %s (%s) targeting %s",
-                    plugin.name,
-                    plugin.plugin._test_id,
+                    plugin.__name__,
+                    plugin._test_id,
                     check,
                 )
 
